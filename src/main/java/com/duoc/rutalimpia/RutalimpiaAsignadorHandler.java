@@ -21,7 +21,6 @@ import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
 
-/** Consumes created-request events from SQS and coordinates Flotas, Rutas, and Solicitudes. */
 public class RutalimpiaAsignadorHandler implements RequestHandler<SQSEvent, Void> {
 
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -43,7 +42,6 @@ public class RutalimpiaAsignadorHandler implements RequestHandler<SQSEvent, Void
                 process(message.getBody(), context);
             } catch (Exception e) {
                 context.getLogger().log("Assignment failed: " + e.getMessage());
-                // The SQS event source retries this record; repeated failures go to the configured DLQ.
                 throw new IllegalStateException("Could not process SQS message " + message.getMessageId(), e);
             }
         }
