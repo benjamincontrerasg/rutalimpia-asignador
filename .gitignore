@@ -1,0 +1,9 @@
+target/
+*.jar
+*.jar.original
+*.log
+.env
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

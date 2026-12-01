@@ -1,51 +1,98 @@
-# Lambda de asignación de RutaLimpia
+# Lambda asignadora de RutaLimpia
 
-Esta función recibe eventos `SOLICITUD_CREADA` desde SQS. Busca un camión disponible, reutiliza una ruta activa de ese camión o crea una, añade la parada y marca la solicitud como `ASIGNADA`. Si no hay camiones disponibles, vuelve a poner el mensaje en la cola con un retraso configurable y la solicitud permanece `PENDIENTE`.
+Función AWS Lambda en Java 21 que consume eventos `SOLICITUD_CREADA` desde Amazon SQS y coordina la asignación de solicitudes entre los microservicios de Flotas, Rutas y Solicitudes.
+
+## Flujo
+
+1. Solicitudes guarda la solicitud como `PENDIENTE` y publica el evento en SQS.
+2. El mapeo de origen de eventos invoca esta función con lotes de un mensaje.
+3. La Lambda busca un camión en estado `DISPONIBLE`.
+4. Reutiliza una ruta activa del camión o crea una ruta, y agrega la parada de retiro.
+5. Actualiza la solicitud a `ASIGNADA`.
+6. Si no hay camiones disponibles, reenvía el evento a la cola con el retraso configurado; la solicitud permanece pendiente.
+7. Si ocurre un error técnico, la función falla para que SQS reintente el mensaje y lo envíe a la DLQ tras los reintentos configurados.
+
+La función consulta si la solicitud ya tiene una parada para reducir duplicados ante reentregas. Para garantizar idempotencia ante invocaciones simultáneas, Rutas debería aplicar una restricción única a `solicitudId`.
 
 ## Requisitos
 
-- JDK 21
-- Maven 3.9 o Maven Wrapper
-- Una cola SQS estándar con trigger a esta función
-- Acceso de red desde Lambda a las URLs privadas de los microservicios
-- Permiso `sqs:SendMessage` para reencolar si no hay camiones disponibles
+- JDK 21.
+- Apache Maven 3.9 o compatible instalado y disponible en `PATH`.
+- Una cola SQS estándar configurada como origen de eventos de la Lambda.
+- Lambda conectada a la VPC y con acceso de red a los microservicios privados.
+- Rol de ejecución con permisos para escribir logs, consumir la cola y enviar mensajes de reintento. No se guardan claves AWS en el código; Lambda usa su rol de ejecución.
 
 ## Compilar
 
 Desde esta carpeta, ejecutar:
 
-```powershell
-mvn clean package -DskipTests
+```bash
+mvn -B clean package
 ```
 
-El paquete para subir a Lambda queda en `target/rutalimpia-asignador.jar`. Si tienes Maven Wrapper, también puedes ejecutar `mvnw.cmd clean package -DskipTests`.
+En Windows PowerShell usa el mismo comando. El JAR sombreado, con dependencias, se genera en `target/rutalimpia-asignador.jar`.
 
-Configurar en Lambda el runtime **Java 21** y el handler:
+## Configuración en AWS Lambda
+
+- Tiempo de ejecución: **Java 21**.
+- Controlador:
 
 ```text
 com.duoc.rutalimpia.RutalimpiaAsignadorHandler::handleRequest
 ```
 
-Mantener el tamaño del lote del trigger SQS en `1`. La función devuelve error ante fallos técnicos; SQS reintenta y, tras el máximo configurado, envía el mensaje a la DLQ.
+- Origen de eventos: cola `rutalimpia-asignacion`, tamaño de lote `1`.
+- Red: VPC y subredes con conectividad a EC2; el grupo de seguridad de Lambda debe poder alcanzar los puertos de los servicios.
+- Después de desplegar una versión nueva, verifica que el mapeo de eventos esté **Enabled**.
+
+Sube `target/rutalimpia-asignador.jar` como paquete de implementación. No subas `target/` al repositorio: se reconstruye desde el código fuente.
 
 ## Variables de entorno
 
-| Variable | Ejemplo | Uso |
+| Variable | Ejemplo de valor | Uso |
 | --- | --- | --- |
-| `FLOTAS_API_URL` | `http://alb-interno` | URL base privada del servicio Flotas. |
-| `RUTAS_API_URL` | `http://alb-interno` | URL base privada del servicio Rutas. |
-| `SOLICITUDES_API_URL` | `http://alb-interno` | URL base privada del servicio Solicitudes. |
-| `SQS_QUEUE_URL` | URL de `rutalimpia-asignacion` | Reencolar cuando no haya camiones disponibles. |
-| `RETRY_DELAY_SECONDS` | `300` | Espera antes de intentar otra vez; máximo 900. |
+| `FLOTAS_API_URL` | `http://<host-privado>:8083` | URL base del microservicio de Flotas. |
+| `RUTAS_API_URL` | `http://<host-privado>:8082` | URL base del microservicio de Rutas. |
+| `SOLICITUDES_API_URL` | `http://<host-privado>:8081` | URL base del microservicio de Solicitudes. |
+| `SQS_QUEUE_URL` | URL de la cola SQS | Cola usada para reintentar cuando no hay camiones. |
+| `RETRY_DELAY_SECONDS` | `300` | Retraso antes de reintentar; valor de 0 a 900 segundos. |
+| `AWS_REGION` | `us-east-1` | Región de SQS; si se omite, se usa `us-east-1`. |
 
-Las tres URLs deben resolver desde la VPC a los servicios correctos. No colocar claves de acceso AWS en estas variables; Lambda debe usar su rol de ejecución.
+Configura en Lambda los valores privados reales del entorno. No reemplaces `<host-privado>` literalmente ni publiques secretos, tokens o identificadores de cuenta en este README.
 
-## Contrato del evento
+## Contrato del mensaje
 
-La Lambda consume el JSON enviado por Solicitudes, con `solicitudId`, `folio`, `direccion`, `tipoResiduo`, `horarioPreferido`, `vecinoId` y `fechaCreacion`.
+El cuerpo del mensaje SQS debe contener un JSON con los datos de la solicitud. Ejemplo:
 
-La función comprueba paradas existentes antes de crear una nueva para tolerar reentregas de SQS. Para una protección completa ante invocaciones simultáneas, Rutas debe añadir una restricción única para `solicitudId`.
+```json
+{
+  "eventType": "SOLICITUD_CREADA",
+  "solicitudId": 1,
+  "folio": "RL-ABC12345",
+  "direccion": "Av. Ejemplo 123",
+  "tipoResiduo": "Papel y carton",
+  "horarioPreferido": "Manana",
+  "vecinoId": 1,
+  "fechaCreacion": "2026-12-01"
+}
+```
 
-## Nota de flujo
+## Verificación
 
-Las solicitudes sin camión disponible vuelven a la cola con retraso, manteniendo su estado pendiente. El servicio Flotas conserva el estado actual del camión; la asignación crea o reutiliza una ruta activa y añade una parada. El cambio de estado del camión al comenzar o terminar una jornada debe realizarlo el flujo del conductor en Flotas.
+1. Crea una solicitud mediante el endpoint de Solicitudes.
+2. Comprueba que se genere un folio y que inicialmente quede `PENDIENTE`.
+3. Revisa la invocación de Lambda y sus logs en CloudWatch.
+4. Consulta la solicitud y verifica que pase a `ASIGNADA`, con una parada asociada a una ruta activa.
+5. Si no hay un camión disponible, verifica que el evento se reprograme y que la solicitud continúe `PENDIENTE`.
+
+No sondees manualmente la cola mientras Lambda consume mensajes, porque competirías con el mapeo de eventos.
+
+## Estructura
+
+```text
+.
+├── src/main/java/com/duoc/rutalimpia/RutalimpiaAsignadorHandler.java
+├── pom.xml
+├── README.md
+└── .gitignore
+```
